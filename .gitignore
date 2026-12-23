@@ -1,0 +1,21 @@
+# Сборка
+build/
+dist/
+*.spec
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# Служебное
+gh_token.txt
+*.log
+err.txt
+out.txt
+
+# IDE
+.idea/
+.vscode/
