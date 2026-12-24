@@ -244,11 +244,111 @@ def self_delete_later(path: Path) -> None:
 
 
 # ============================================================
+#  PATH (автодобавление утилит)
+# ============================================================
+
+def _read_user_path() -> str:
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, "Environment") as k:
+            val, _ = winreg.QueryValueEx(k, "Path")
+            return val or ""
+    except FileNotFoundError:
+        return ""
+    except Exception:
+        return ""
+
+
+def _write_user_path(value: str) -> None:
+    import winreg
+    key = winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, "Environment",
+                             0, winreg.KEY_SET_VALUE)
+    with key:
+        winreg.SetValueEx(key, "Path", 0, winreg.REG_EXPAND_SZ, value)
+
+
+def _broadcast_env_change() -> None:
+    """Даёт новым консолям подхватить обновлённый PATH.
+
+    Используем SendMessageTimeout, а не SendMessage: обычный broadcast
+    с HWND_BROADCAST может навсегда зависнуть, если какое-то окно
+    не отвечает на WM_SETTINGCHANGE.
+    """
+    if not IS_WINDOWS:
+        return
+    try:
+        import ctypes
+        HWND_BROADCAST = 0xFFFF
+        WM_SETTINGCHANGE = 0x1A
+        SMTO_ABORTIFHUNG = 0x0002
+        ctypes.windll.user32.SendMessageTimeoutW(
+            HWND_BROADCAST, WM_SETTINGCHANGE, 0,
+            "Environment", SMTO_ABORTIFHUNG, 5000, None)
+    except Exception:
+        pass
+
+
+def add_to_user_path(folder: Path) -> bool:
+    """Добавляет папку в PATH текущего пользователя (HKCU)."""
+    if not IS_WINDOWS:
+        return False
+    target = str(folder)
+    current = _read_user_path()
+    parts = [p.strip() for p in current.split(";") if p.strip()]
+    if any(os.path.normcase(p) == os.path.normcase(target) for p in parts):
+        return False   # уже есть
+    parts.append(target)
+    _write_user_path(";".join(parts))
+    _broadcast_env_change()
+    return True
+
+
+def remove_from_user_path(folder: Path) -> bool:
+    if not IS_WINDOWS:
+        return False
+    target = str(folder)
+    current = _read_user_path()
+    parts = [p.strip() for p in current.split(";") if p.strip()]
+    new = [p for p in parts
+           if os.path.normcase(p) != os.path.normcase(target)]
+    if len(new) == len(parts):
+        return False
+    _write_user_path(";".join(new))
+    _broadcast_env_change()
+    return True
+
+
+def bin_dir(install_dir: Path) -> Path:
+    return install_dir / "bin"
+
+
+def create_path_shims(selected: list[dict], install_dir: Path, log) -> Path:
+    """Создаёт в <install>/bin .bat-заглушки: pyhotkey, pyserver, …
+
+    Папка bin добавляется в PATH, поэтому в консоли работает
+    просто `pyhotkey` / `pyserver`.
+    """
+    bd = bin_dir(install_dir)
+    bd.mkdir(parents=True, exist_ok=True)
+    for t in selected:
+        launcher = install_dir / t["name"] / t["launcher"].name
+        shim = bd / f"{t['name']}.bat"
+        shim.write_text(
+            "@echo off\r\n"
+            f'call "%~dp0..\\{t["name"]}\\{t["launcher"].name}" %*\r\n',
+            encoding="utf-8",
+        )
+    log(f"  • заглушки в {bd} ({len(selected)} шт.)")
+    return bd
+
+
+# ============================================================
 #  УСТАНОВКА / УДАЛЕНИЕ
 # ============================================================
 
 def run_install(selected: list[dict], install_dir: Path,
-                desktop: bool, startmenu: bool, log) -> None:
+                desktop: bool, startmenu: bool, add_path: bool,
+                log) -> None:
     install_dir.mkdir(parents=True, exist_ok=True)
     copy_tools(selected, install_dir, log)
 
@@ -267,6 +367,15 @@ def run_install(selected: list[dict], install_dir: Path,
             make_shortcut(sm / f"{t['name']}.lnk",
                           install_dir / t["name"] / t["launcher"].name)
         log(f"  • меню Пуск: {len(selected)} шт.")
+
+    if add_path:
+        log("Добавляю в PATH…")
+        bd = create_path_shims(selected, install_dir, log)
+        if add_to_user_path(bd):
+            log(f"  • {bd} добавлен в PATH пользователя")
+            log("    (вступит в силу для новых окон консоли)")
+        else:
+            log("  • PATH уже содержит эту папку")
 
     if copy_uninstaller(install_dir):
         make_shortcut(start_menu_dir() / "Удалить Tools.lnk",
@@ -295,6 +404,9 @@ def run_uninstall(log) -> list[str]:
     # 3. папки установки (перебираем кандидатов)
     candidates = [default_install_dir(), program_files_dir()]
     for c in candidates:
+        if c.exists():
+            if remove_from_user_path(bin_dir(c)):
+                log(f"  • {bin_dir(c)} убран из PATH")
         if c.exists() and any((c / t["name"]).exists()
                               for t in discover_tools()):
             log(f"  • удаляю {c}")
@@ -325,6 +437,7 @@ def launch_gui(initial_dir: str | None = None) -> None:
     state = {
         "desktop": tk.BooleanVar(value=True),     # галочки по умолчанию ВКЛ
         "startmenu": tk.BooleanVar(value=True),
+        "add_path": tk.BooleanVar(value=True),    # добавлять в PATH
         "preset": tk.StringVar(value="local"),    # local | program_files | custom
         "install_dir": tk.StringVar(
             value=initial_dir or str(default_install_dir())),
@@ -348,6 +461,9 @@ def launch_gui(initial_dir: str | None = None) -> None:
                            offvalue=False)
     m_opts.add_checkbutton(label="Ярлык в меню Пуск",
                            variable=state["startmenu"], onvalue=True,
+                           offvalue=False)
+    m_opts.add_checkbutton(label="Добавлять утилиты в PATH (команды pyhotkey, pyserver)",
+                           variable=state["add_path"], onvalue=True,
                            offvalue=False)
     m_opts.add_separator()
     m_opts.add_checkbutton(label="Папка: локальная (без админа)",
@@ -476,6 +592,11 @@ def launch_gui(initial_dir: str | None = None) -> None:
                    activebackground="#f0f2f5", font=("Segoe UI", 9),
                    bd=0, highlightthickness=0, cursor="hand2").pack(
         side="left", padx=(18, 0))
+    tk.Checkbutton(opt_row, text="Добавить в PATH",
+                   variable=state["add_path"], bg="#f0f2f5", fg="#0f172a",
+                   activebackground="#f0f2f5", font=("Segoe UI", 9),
+                   bd=0, highlightthickness=0, cursor="hand2").pack(
+        side="left", padx=(18, 0))
 
     # ---------- журнал ----------
     log_frame = tk.LabelFrame(root, text="  Журнал  ",
@@ -559,12 +680,14 @@ def launch_gui(initial_dir: str | None = None) -> None:
 
         desktop = state["desktop"].get()
         startmenu = state["startmenu"].get()
+        add_path = state["add_path"].get()
         names = ", ".join(t["name"] for t in selected)
 
         def job() -> None:
             log(f"▶ Установка: {names}")
             log(f"  Папка: {install_dir}")
-            run_install(selected, install_dir, desktop, startmenu, log)
+            run_install(selected, install_dir, desktop, startmenu,
+                        add_path, log)
             log("✅ Готово! Утилиты установлены.")
             if desktop or startmenu:
                 log("   Ярлыки созданы согласно выбранным параметрам.")
